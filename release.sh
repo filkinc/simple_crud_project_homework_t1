@@ -5,7 +5,7 @@
 #   Релиз (по умолчанию):  ./release.sh -v 6.19.0 [-p]
 #     1. ветка release-6.19.0 от develop
 #     2. версия во всех pom.xml -> 6.19.0.0
-#     3. коммит "ap version, release 6.19.0"
+#     3. коммит "up version, release 6.19.0"
 #     4. тег 6.19.0.0
 #     5. merge release-6.19.0 -> develop
 #     6. версия в develop -> 6.20.0-SNAPSHOT (+ коммит)
@@ -14,8 +14,11 @@
 #     1. (фикс уже закоммичен в develop)
 #     2. merge develop -> release-6.19.0
 #     3. версия -> 6.19.0.X (X = последний тег 6.19.0.* + 1)
-#     4. коммит "ap version, fix 6.19.0.X"
+#     4. коммит "up version, fix 6.19.0.X"
 #     5. тег 6.19.0.X
+#
+#   Проверили локально и всё ок  -> ./release.sh [-f] -v 6.19.0 --publish
+#   Передумали (ещё не пушили)   -> ./release.sh [-f] -v 6.19.0 --rollback
 #
 set -Eeuo pipefail
 
@@ -24,9 +27,11 @@ REMOTE="${REMOTE:-origin}"
 DEVELOP_BRANCH="${DEVELOP_BRANCH:-develop}"
 RELEASE_PREFIX="${RELEASE_PREFIX:-release-}"
 VERSION_TOOL="${VERSION_TOOL:-auto}"   # auto | maven | sed
+COMMIT_PREFIX="${COMMIT_PREFIX:-up version}"
 
 # ---------- параметры ----------
 MODE="release"
+ACTION="run"        # run | publish | rollback
 VERSION=""
 NEXT_VERSION=""
 PUSH=false
@@ -44,6 +49,8 @@ usage() {
 Опции:
   -f, --fix             фикс-сборка вместо релиза
   -p, --push            запушить ветки и тег в $REMOTE (иначе всё остаётся локально)
+      --publish         запушить уже собранный локально релиз/фикс (ничего не пересобирая)
+  -r, --rollback        откатить локальный, ещё не запушенный релиз/фикс
       --next X.Y.Z-SNAPSHOT
                         следующая dev-версия для develop (по умолчанию X.(Y+1).0-SNAPSHOT)
   -n, --dry-run         только показать, что будет сделано
@@ -53,6 +60,13 @@ usage() {
 Переменные окружения:
   REMOTE=$REMOTE  DEVELOP_BRANCH=$DEVELOP_BRANCH  RELEASE_PREFIX=$RELEASE_PREFIX
   VERSION_TOOL=$VERSION_TOOL  (auto: mvnw/mvn versions:set, иначе sed; maven; sed)
+  COMMIT_PREFIX="$COMMIT_PREFIX"
+
+Примеры:
+  $(basename "$0") -v 6.19.0                 релиз локально
+  $(basename "$0") -v 6.19.0 --publish       запушить его после проверки
+  $(basename "$0") -v 6.19.0 --rollback      или откатить
+  $(basename "$0") -f -v 6.19.0 -p           фикс сразу с push
 EOF
 }
 
@@ -71,7 +85,7 @@ run() {
 on_error() {
   local code=$? line=$1
   warn "Ошибка (код $code) на строке $line. Текущая ветка: $(git branch --show-current 2>/dev/null || echo '?')"
-  if ! $PUSH; then
+  if [[ "$ACTION" == run ]] && ! $PUSH; then
     warn "Ничего не запушено — всё можно откатить локально (git reset / git tag -d / git branch -D)."
   fi
   exit "$code"
@@ -83,6 +97,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -f|--fix)      MODE="fix"; shift ;;
     -p|--push)     PUSH=true; shift ;;
+    --publish)     ACTION="publish"; shift ;;
+    -r|--rollback) ACTION="rollback"; shift ;;
     -n|--dry-run)  DRY_RUN=true; shift ;;
     -y|--yes)      ASSUME_YES=true; shift ;;
     -v|--version)  [[ $# -ge 2 ]] || die "После $1 нужна версия"; VERSION="$2"; shift 2 ;;
@@ -96,9 +112,13 @@ done
 
 [[ -n "$VERSION" ]] || { usage >&2; die "Не указана версия (-v X.Y.Z)"; }
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Версия должна быть вида X.Y.Z, получено: $VERSION"
-if [[ -n "$NEXT_VERSION" && "$MODE" == "fix" ]]; then
-  die "--next имеет смысл только для релиза"
+if [[ -n "$NEXT_VERSION" && ( "$MODE" == "fix" || "$ACTION" != run ) ]]; then
+  die "--next имеет смысл только при сборке релиза"
 fi
+if [[ "$ACTION" == rollback ]] && $PUSH; then
+  die "--rollback и --push несовместимы"
+fi
+[[ "$ACTION" == publish ]] && PUSH=true
 
 # ---------- окружение ----------
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Запускать нужно внутри git-репозитория"
@@ -118,7 +138,7 @@ esac
 
 HAS_REMOTE=false
 git remote get-url "$REMOTE" >/dev/null 2>&1 && HAS_REMOTE=true
-if $PUSH && ! $HAS_REMOTE; then die "Указан --push, но remote '$REMOTE' не настроен"; fi
+if $PUSH && ! $HAS_REMOTE; then die "Нужен push, но remote '$REMOTE' не настроен"; fi
 
 # ---------- helpers ----------
 # Версия корневого pom.xml (первый <version> вне блока <parent>)
@@ -155,6 +175,10 @@ commit_poms() {
 branch_exists_local()  { git show-ref --verify --quiet "refs/heads/$1"; }
 branch_exists_remote() { $HAS_REMOTE && git show-ref --verify --quiet "refs/remotes/$REMOTE/$1"; }
 tag_exists()           { git show-ref --verify --quiet "refs/tags/$1"; }
+# есть ли ref на сервере (спрашиваем сам remote, а не локальный кэш)
+remote_has_ref()       { $HAS_REMOTE && git ls-remote --exit-code "$REMOTE" "$1" >/dev/null 2>&1; }
+parent_count()         { git rev-list --parents -n1 "$1" | awk '{print NF-1}'; }
+is_ancestor()          { git merge-base --is-ancestor "$1" "$2"; }
 
 # checkout + fast-forward до состояния на remote
 checkout_synced() {
@@ -188,16 +212,17 @@ confirm() {
   [[ "$ans" =~ ^[YyДд]$ ]] || die "Отменено"
 }
 
-next_fix_number() {
+last_fix_number() {
   local last
   last="$(git tag -l "${VERSION}.*" | grep -E "^${VERSION//./\\.}\.[0-9]+$" |
           awk -F. '{print $NF}' | sort -n | tail -1 || true)"
   [[ -n "$last" ]] || die "Не найдено ни одного тега ${VERSION}.* — сначала сделайте релиз"
-  echo $((last + 1))
+  echo "$last"
 }
+next_fix_number() { echo $(( $(last_fix_number) + 1 )); }
 
 # ---------- проверки ----------
-[[ -z "$(git status --porcelain)" ]] || die "Есть незакоммиченные изменения — закоммитьте или уберите их в stash"
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "Есть незакоммиченные изменения в отслеживаемых файлах — закоммитьте или уберите их в stash"
 
 START_BRANCH="$(git branch --show-current)"
 if $HAS_REMOTE; then
@@ -225,7 +250,7 @@ do_release() {
 
   РЕЛИЗ $VERSION
     ветка:        $DEVELOP_BRANCH -> $REL_BRANCH
-    версия:       $tag  (коммит "ap version, release $VERSION")
+    версия:       $tag  (коммит "$COMMIT_PREFIX, release $VERSION")
     тег:          $tag
     develop:      merge $REL_BRANCH, затем версия $NEXT_VERSION
     push:         $($PUSH && echo "да ($REMOTE)" || echo "нет, только локально")
@@ -236,13 +261,13 @@ EOF
   checkout_synced "$DEVELOP_BRANCH"
   run git checkout -q -b "$REL_BRANCH"
   set_version "$tag"
-  commit_poms "ap version, release $VERSION"
+  commit_poms "$COMMIT_PREFIX, release $VERSION"
   run git tag -a "$tag" -m "Release $tag"
 
   run git checkout -q "$DEVELOP_BRANCH"
   merge_into_current "$REL_BRANCH"
   set_version "$NEXT_VERSION"
-  commit_poms "ap version, next development $NEXT_VERSION"
+  commit_poms "$COMMIT_PREFIX, next development $NEXT_VERSION"
 
   if $PUSH; then
     log "Push в $REMOTE"
@@ -266,7 +291,7 @@ do_fix() {
 
   ФИКС $tag
     merge:        $DEVELOP_BRANCH -> $REL_BRANCH
-    версия:       $tag  (коммит "ap version, fix $tag")
+    версия:       $tag  (коммит "$COMMIT_PREFIX, fix $tag")
     тег:          $tag
     push:         $($PUSH && echo "да ($REMOTE)" || echo "нет, только локально")
 
@@ -277,7 +302,7 @@ EOF
   checkout_synced "$REL_BRANCH"
   merge_into_current "$DEVELOP_BRANCH"
   set_version "$tag"
-  commit_poms "ap version, fix $tag"
+  commit_poms "$COMMIT_PREFIX, fix $tag"
   run git tag -a "$tag" -m "Fix $tag"
 
   if $PUSH; then
@@ -287,15 +312,119 @@ EOF
   RESULT_TAG="$tag"
 }
 
+# ---------- публикация собранного локально ----------
+do_publish() {
+  local tag refs
+  branch_exists_local "$REL_BRANCH" || die "Локальной ветки $REL_BRANCH нет — публиковать нечего"
+  if [[ "$MODE" == release ]]; then
+    tag="${VERSION}.0"
+    tag_exists "$tag" || die "Локального тега $tag нет — сначала соберите релиз"
+    is_ancestor "$REL_BRANCH" "$DEVELOP_BRANCH" ||
+      die "$REL_BRANCH ещё не влита в $DEVELOP_BRANCH — релиз собран не до конца"
+    refs=("$REL_BRANCH" "$DEVELOP_BRANCH" "refs/tags/$tag")
+  else
+    tag="${VERSION}.$(last_fix_number)"
+    [[ "$tag" != "${VERSION}.0" ]] || die "Фиксов для $VERSION ещё не было"
+    refs=("$REL_BRANCH" "refs/tags/$tag")
+  fi
+  if remote_has_ref "refs/tags/$tag"; then die "Тег $tag уже есть в $REMOTE — уже опубликовано"; fi
+
+  printf '\n  PUBLISH %s -> %s:  %s\n\n' "$tag" "$REMOTE" "${refs[*]}"
+  confirm
+  run git push --atomic -u "$REMOTE" "${refs[@]}"
+  RESULT_TAG="$tag"
+}
+
+# ---------- откат локального релиза ----------
+rollback_release() {
+  local tag="${VERSION}.0" rel_tip merge target="" reset_dev=false
+  branch_exists_local "$REL_BRANCH" || die "Локальной ветки $REL_BRANCH нет — откатывать нечего"
+  if remote_has_ref "refs/heads/$REL_BRANCH" || remote_has_ref "refs/tags/$tag"; then
+    die "$REL_BRANCH или тег $tag уже есть в $REMOTE — локальный откат небезопасен"
+  fi
+  rel_tip="$(git rev-parse "$REL_BRANCH")"
+
+  # Если релиз уже влит в develop, develop должен выглядеть ровно так:
+  #   develop   = коммит со SNAPSHOT-версией
+  #   develop~1 = merge, второй родитель которого = вершина release-ветки
+  if is_ancestor "$rel_tip" "$DEVELOP_BRANCH"; then
+    merge="$(git rev-parse "$DEVELOP_BRANCH~1" 2>/dev/null || true)"
+    if [[ -z "$merge" || "$(parent_count "$merge")" != 2 ||
+          "$(git rev-parse "$merge^2")" != "$rel_tip" ]]; then
+      die "$DEVELOP_BRANCH не в ожидаемом состоянии (после релиза уже были коммиты?) — откатите вручную"
+    fi
+    if branch_exists_remote "$DEVELOP_BRANCH" && is_ancestor "$merge" "$REMOTE/$DEVELOP_BRANCH"; then
+      die "$DEVELOP_BRANCH с релизом уже запушен — локальный откат небезопасен"
+    fi
+    target="$(git rev-parse "$DEVELOP_BRANCH~2")"
+    reset_dev=true
+  fi
+
+  printf '\n  ROLLBACK релиза %s (локально)\n' "$VERSION"
+  $reset_dev && printf '    %-12s reset --hard на %s (убрать merge и SNAPSHOT-коммит)\n' "$DEVELOP_BRANCH:" "$(git log -1 --format='%h %s' "$target")"
+  tag_exists "$tag" && printf '    %-12s удалить\n' "тег $tag:"
+  printf '    %-12s удалить\n\n' "$REL_BRANCH:"
+  confirm
+
+  run git checkout -q "$DEVELOP_BRANCH"
+  $reset_dev && run git reset -q --hard "$target"
+  if tag_exists "$tag"; then run git tag -d "$tag" >/dev/null; fi
+  run git branch -q -D "$REL_BRANCH"
+  RESULT_TAG="откат $tag"
+}
+
+# ---------- откат локального фикса ----------
+rollback_fix() {
+  local n tag tag_commit prev target
+  branch_exists_local "$REL_BRANCH" || die "Локальной ветки $REL_BRANCH нет — откатывать нечего"
+  n="$(last_fix_number)"
+  [[ "$n" -ge 1 ]] || die "Фиксов для $VERSION нет — откатывать нечего"
+  tag="${VERSION}.${n}"
+  if remote_has_ref "refs/tags/$tag"; then die "Тег $tag уже есть в $REMOTE — локальный откат небезопасен"; fi
+
+  tag_commit="$(git rev-parse "$tag^{commit}")"
+  [[ "$tag_commit" == "$(git rev-parse "$REL_BRANCH")" ]] ||
+    die "Тег $tag не на вершине $REL_BRANCH (после него были коммиты) — откатите вручную"
+  if branch_exists_remote "$REL_BRANCH" && is_ancestor "$tag_commit" "$REMOTE/$REL_BRANCH"; then
+    die "$REL_BRANCH с фиксом уже запушена — локальный откат небезопасен"
+  fi
+
+  # tag_commit = смена версии; перед ним обычно merge develop -> release
+  prev="$(git rev-parse "$tag_commit~1")"
+  if [[ "$(parent_count "$prev")" == 2 ]] && is_ancestor "$prev^2" "$DEVELOP_BRANCH"; then
+    target="$(git rev-parse "$prev^1")"
+  else
+    target="$prev"
+  fi
+
+  printf '\n  ROLLBACK фикса %s (локально)\n' "$tag"
+  printf '    %-16s reset --hard на %s\n' "$REL_BRANCH:" "$(git log -1 --format='%h %s' "$target")"
+  printf '    %-16s удалить\n\n' "тег $tag:"
+  confirm
+
+  run git checkout -q "$REL_BRANCH"
+  run git reset -q --hard "$target"
+  run git tag -d "$tag" >/dev/null
+  RESULT_TAG="откат $tag"
+}
+
 RESULT_TAG=""
-case "$MODE" in
-  release) do_release ;;
-  fix)     do_fix ;;
+case "$ACTION:$MODE" in
+  run:release)      do_release ;;
+  run:fix)          do_fix ;;
+  publish:*)        do_publish ;;
+  rollback:release) rollback_release ;;
+  rollback:fix)     rollback_fix ;;
 esac
 
-# вернуться туда, откуда стартовали
-if [[ -n "$START_BRANCH" && "$(git branch --show-current)" != "$START_BRANCH" ]]; then
+# вернуться туда, откуда стартовали (если ветка ещё существует)
+if [[ -n "$START_BRANCH" && "$(git branch --show-current)" != "$START_BRANCH" ]] &&
+   branch_exists_local "$START_BRANCH"; then
   run git checkout -q "$START_BRANCH"
 fi
 
-log "Готово: $RESULT_TAG$($PUSH || echo ' (локально, для публикации запустите git push или используйте -p)')"
+if [[ "$ACTION" == run ]] && ! $PUSH; then
+  log "Готово: $RESULT_TAG (локально). Опубликовать: --publish, откатить: --rollback"
+else
+  log "Готово: $RESULT_TAG"
+fi
